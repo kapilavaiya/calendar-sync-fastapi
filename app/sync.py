@@ -59,12 +59,17 @@ async def apply_events(
                 row["full_sync_id"] = full_sync_id
         stmt = insert(Event).values(rows)
         changes = {"resource": stmt.excluded.resource}
+        # Ignore unchanged echoes. A full snapshot must still mark every surviving row.
+        needs_update = None
         if full_sync_id is not None:
             changes["full_sync_id"] = stmt.excluded.full_sync_id
+        else:
+            needs_update = Event.resource.is_distinct_from(stmt.excluded.resource)
         await db.execute(
             stmt.on_conflict_do_update(
                 index_elements=[Event.account_id, Event.google_id],
                 set_=changes,
+                where=needs_update,
             )
         )
     # A parent converted to a one-time event also loses its recurring exceptions.
@@ -84,6 +89,17 @@ async def apply_events(
         )
 
 
+def page_tokens(page: dict) -> tuple[str | None, str | None]:
+    """Only the final page can supply a new cursor. Reject ambiguous snapshots."""
+    next_page = page.get("nextPageToken")
+    next_sync = page.get("nextSyncToken")
+    if next_sync is None and isinstance(next_page, str) and next_page:
+        return next_page, None
+    if next_page is None and isinstance(next_sync, str) and next_sync:
+        return None, next_sync
+    raise GoogleError(502, "Expected one Google page token or sync token")
+
+
 async def pull(db: AsyncSession, account: Account, google: Google, token: str | None) -> str:
     params = {"showDeleted": "true", "singleEvents": "false", "maxResults": "1000"}
     # Reconcile full snapshots in place so a new cursor never changes surviving local IDs.
@@ -99,54 +115,57 @@ async def pull(db: AsyncSession, account: Account, google: Google, token: str | 
         items = page.get("items", [])
         if not isinstance(items, list):
             raise GoogleError(502, "Invalid Google event page")
+        next_page, next_sync = page_tokens(page)
         await apply_events(
             db, account, items, inactive_parents=inactive_parents, full_sync_id=full_sync_id
         )
         received += len(items)
-        next_page = page.get("nextPageToken")
-        next_sync = page.get("nextSyncToken")
-        if isinstance(next_page, str) and next_page:
-            if next_page in seen_pages:
-                raise GoogleError(502, "Google repeated a page token")
-            seen_pages.add(next_page)
-            params["pageToken"] = next_page
-        elif isinstance(next_sync, str) and next_sync:
-            if full_sync_id is not None:
-                await db.execute(
-                    delete(Event).where(
-                        Event.account_id == account.id,
-                        Event.full_sync_id.is_distinct_from(full_sync_id),
-                    )
-                )
-            if received or full_sync_id is not None:
-                logger.info(
-                    "Calendar pull account=%s full=%s pages=%d items=%d",
-                    account.id,
-                    full_sync_id is not None,
-                    len(seen_pages) + 1,
-                    received,
-                )
-            return next_sync
-        else:
-            raise GoogleError(502, "Google omitted the sync token")
+        if next_sync is not None:
+            break
+        assert next_page is not None
+        if next_page in seen_pages:
+            raise GoogleError(502, "Google repeated a page token")
+        seen_pages.add(next_page)
+        params["pageToken"] = next_page
+
+    if full_sync_id is not None:
+        await db.execute(
+            delete(Event).where(
+                Event.account_id == account.id,
+                Event.full_sync_id.is_distinct_from(full_sync_id),
+            )
+        )
+    if received or full_sync_id is not None:
+        logger.info(
+            "Calendar pull account=%s full=%s pages=%d items=%d",
+            account.id,
+            full_sync_id is not None,
+            len(seen_pages) + 1,
+            received,
+        )
+    return next_sync
+
+
+async def pull_with_recovery(db: AsyncSession, account: Account, google: Google) -> str:
+    """Discard a failed incremental pull before attempting one full snapshot."""
+    cursor = account.sync_token
+    try:
+        async with db.begin_nested():
+            return await pull(db, account, google, cursor)
+    except GoogleError as exc:
+        if exc.status != 410 or not cursor:
+            raise
+    await db.refresh(account)
+    logger.info("Expired cursor, rebuilding snapshot for account=%s", account.id)
+    async with db.begin_nested():
+        return await pull(db, account, google, None)
 
 
 async def synchronize(db: AsyncSession, account: Account, google: Google) -> None:
     """Roll back incomplete pulls, but let the caller commit retry information."""
     interval = google.settings.sync_interval_seconds
-    cursor = account.sync_token
     try:
-        try:
-            async with db.begin_nested():
-                account.sync_token = await pull(db, account, google, cursor)
-        except GoogleError as exc:
-            if exc.status != 410 or not cursor:
-                raise
-            # Discard even deletions from earlier pages before resetting the cursor.
-            await db.refresh(account)
-            logger.info("Expired cursor, rebuilding snapshot for account=%s", account.id)
-            async with db.begin_nested():
-                account.sync_token = await pull(db, account, google, None)
+        account.sync_token = await pull_with_recovery(db, account, google)
     except Exception as exc:
         # A rolled-back refresh inside the savepoint can expire ORM attributes.
         await db.refresh(account)

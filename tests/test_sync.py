@@ -5,7 +5,7 @@ from time import monotonic, sleep
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import literal_column, select
 from sqlalchemy.orm import Session
 
 from app.main import create_app
@@ -148,14 +148,50 @@ def test_cancelled_instance_is_hidden_until_series_is_deleted(api, google, sessi
         assert db.scalar(select(Event)) is None
 
 
-def test_google_echo_of_api_change_does_not_duplicate_or_write_back(api, google):
+def test_google_echo_of_api_change_does_not_duplicate_or_write_back(api, google, sessions):
     created = api.post("/events", json=ALL_DAY).json()
     google.page(google_resource(created))
     assert api.post("/sync").is_success
+    # PostgreSQL changes xmin when a new transaction rewrites a row.
+    version = select(literal_column("xmin")).select_from(Event)
+    with sessions() as db:
+        before = db.execute(version).scalar_one()
     google.page(google_resource(created), token="second")
     assert api.post("/sync").is_success
+    with sessions() as db:
+        assert db.execute(version).scalar_one() == before
     assert api.get("/events").json() == [created]
     assert [request.method for request in google.requests] == ["POST", "GET", "GET"]
+
+
+@pytest.mark.parametrize("page_token", ["more", 7])
+def test_ambiguous_last_page_cannot_prune_a_calendar(api, google, page_token):
+    google.page(event("keep"), token="old")
+    assert api.post("/sync").is_success
+    original = api.get("/events").json()
+    google.fail(410)
+    google.page(event("partial"), next_page="second")
+    ambiguous = {"items": [], "nextPageToken": page_token, "nextSyncToken": "premature"}
+    google.replies.append(httpx.Response(200, json=ambiguous))
+
+    assert api.post("/sync").status_code == 502
+    assert api.get("/events").json() == original
+    assert api.get("/sync").json()["failures"] == 1
+    google.page(token="new")
+    assert api.post("/sync").is_success
+    assert google.requests[-1].url.params["syncToken"] == "old"
+
+
+def test_full_resync_keeps_an_unchanged_event(api, google):
+    unchanged = event("same")
+    google.page(unchanged, event("removed"))
+    assert api.post("/sync").is_success
+    original = api.get("/events/same").json()
+
+    google.fail(410)
+    google.page(unchanged, token="new")
+    assert api.post("/sync").is_success
+    assert api.get("/events").json() == [original]
 
 
 def test_pull_repairs_failed_commit_after_google_write(api, google, monkeypatch):
