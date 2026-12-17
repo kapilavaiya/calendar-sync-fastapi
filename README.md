@@ -2,7 +2,7 @@
 
 A FastAPI backend that mirrors each connected user's primary Google Calendar in PostgreSQL. It uses SQLAlchemy 2, Alembic, Pydantic, OAuth 2.0 and the Calendar v3 REST API.
 
-[Demo video (MP4, 1 min 13 sec)](docs/calendar-sync-demo.mp4) · [Swagger UI after startup](http://localhost:8000/docs) · [API examples](#create-read-update-and-delete) · [Limitations](#assumptions-and-limitations)
+[Live booking (1:15)](docs/calendar-sync-live.mp4) · [Full demo (2:32)](docs/calendar-sync-demo.mp4) · [Swagger UI after startup](http://localhost:8000/docs) · [API examples](#create-read-update-and-delete) · [Limitations](#assumptions-and-limitations)
 
 - A successful create, patch or delete returns after Google accepts the change and PostgreSQL commits it. Reads come from PostgreSQL.
 - A worker starts with FastAPI, imports the calendar after login, then polls for changes every 30 seconds by default. Keep the application running for automatic sync. No public webhook, Redis or separate scheduler is needed.
@@ -10,15 +10,25 @@ A FastAPI backend that mirrors each connected user's primary Google Calendar in 
 
 ## Demo
 
-The video shows a Chrome test client exercising the FastAPI application with a temporary PostgreSQL schema and a simulated Google Calendar API. The client displays request excerpts and verified results, including database checks. The recording uses a three-second polling interval to show automatic imports.
+[Watch the live meeting booking](docs/calendar-sync-live.mp4) or download the [full walkthrough](docs/calendar-sync-demo.mp4), which adds the original simulated tests after the live section.
 
-| Time | What to watch |
-| --- | --- |
-| 0:06 | Create a weekly series and expand its four occurrences |
-| 0:17 | Edit one meeting, cancel another and rename the parent |
-| 0:33 | Reject an outdated update with HTTP 412 |
-| 0:38 | Import a calendar event, find its new title and observe its deletion without calling `POST /sync` |
-| 1:01 | Delete the series and verify cleanup |
+In the first section, an automated Chrome session uses Swagger UI to book a private weekly meeting on a connected Google account. The filtered calendar view reads the series and its dates directly from the live Google Calendar API. The recording uses a custom viewer for the booking and SQL results so other appointments, account information and credentials stay off screen. The viewer is a recording aid. The application itself is a backend service.
+
+The room change goes directly to Google. The worker picks it up and updates the same PostgreSQL row. The recording uses an isolated database schema and a three-second polling interval. The application default is 30 seconds. The meeting had no guests and the entire series was deleted after the test.
+
+| Time | Source | What to watch |
+| --- | --- | --- |
+| 0:00 | Live | Submit the recurring meeting in Swagger UI and check the 201 response |
+| 0:20 | Live | Open the confirmed meeting and inspect its four dates |
+| 0:29 | Live | Match the Google event ID with the row in PostgreSQL |
+| 0:34 | Live | Change the room through Google and verify the automated import |
+| 0:54 | Live | Cancel one occurrence, delete the series and confirm cleanup |
+| 1:15 | Transition | The remaining tests use a simulated Google Calendar API |
+| 1:25 | Simulated | Create a weekly series and expand its four occurrences |
+| 1:36 | Simulated | Edit one date, cancel another and rename the series |
+| 1:52 | Simulated | Reject a stale update with HTTP 412 |
+| 1:57 | Simulated | Automatically import a new event, an edit and a deletion |
+| 2:20 | Simulated | Remove the series and verify cleanup |
 
 ## Architecture
 
