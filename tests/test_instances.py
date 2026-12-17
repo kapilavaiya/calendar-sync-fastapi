@@ -95,6 +95,25 @@ def test_occurrence_cannot_modify_unrelated_event_or_stale_version(api, google, 
     assert [req.method for req in google.requests] == ["POST", "GET", "GET", "GET"]
 
 
+@pytest.mark.parametrize("reply", ["still_active", "wrong_id", "empty"])
+def test_cancel_requires_confirmation_for_this_occurrence(api, google, series, reply):
+    item = occurrence(series)
+    google.page(google_resource(series), item)
+    assert api.post("/sync").is_success
+    before = api.get("/events").json()
+    assert len(before) == 2
+    response = {
+        "still_active": item,
+        "wrong_id": {"id": "other", "status": "cancelled"},
+        "empty": {},
+    }[reply]
+    google.replies.extend([httpx.Response(200, json=data) for data in (item, response)])
+
+    path = f"/events/{series['id']}/instances/{item['id']}"
+    assert api.delete(path).status_code == 502
+    assert api.get("/events").json() == before
+
+
 def test_filter_before_paging(api, google):
     google.page(
         event("a", summary="Budget", location="100% Studio"),

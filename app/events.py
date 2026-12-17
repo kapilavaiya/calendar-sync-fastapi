@@ -136,6 +136,15 @@ async def get_event(event_id: str, db: DB, account: CurrentAccount) -> EventRead
     return await local_event(db, account, event_id)
 
 
+def verify_write(result: dict, event_id: str, *, cancelling: bool = False) -> None:
+    """Only mirror a POST or PATCH response for the requested event and operation."""
+    if result.get("id") != event_id:
+        raise GoogleError(502, "Google returned an unexpected event ID")
+    allowed = ("cancelled",) if cancelling else ("confirmed", "tentative")
+    if result.get("status") not in allowed:
+        raise GoogleError(502, "Google returned an unexpected event status")
+
+
 @router.post("", status_code=201, response_model_exclude_unset=True)
 async def create_event(
     data: EventCreate,
@@ -151,6 +160,7 @@ async def create_event(
     body = event_body(data)
     body["id"] = (idempotency_key or uuid4()).hex
     created = await google.events(account, "POST", body=body)
+    verify_write(created, body["id"])
     await apply_events(db, account, [created])
     saved = await local_event(db, account, created["id"])
     await db.commit()
@@ -172,14 +182,14 @@ async def modify(
         key: event[key] for key in ("id", "recurringEventId", "originalStartTime") if key in event
     }
     cancelled["status"] = "cancelled"
-    cancel_instance = patch is None and "recurringEventId" in event
+    # Google handles a single occurrence cancellation as an update to the instance.
+    body = patch
+    if patch is None and event.get("recurringEventId"):
+        body = {"status": "cancelled"}
+    method = "DELETE" if body is None else "PATCH"
     try:
         result = await google.events(
-            account,
-            "PATCH" if patch is not None or cancel_instance else "DELETE",
-            event_id=event["id"],
-            etag=event["etag"],
-            body={"status": "cancelled"} if cancel_instance else patch,
+            account, method, event_id=event["id"], etag=event["etag"], body=body
         )
     except GoogleError as exc:
         if exc.status in (404, 410):
@@ -193,10 +203,14 @@ async def modify(
             await db.commit()
         raise
 
-    if patch is not None and result.get("id") != event["id"]:
-        raise GoogleError(502, "Google returned an unexpected event ID")
-    await apply_events(db, account, [cancelled if patch is None else result])
-    saved = await local_event(db, account, result["id"]) if patch is not None else None
+    if method == "PATCH":
+        verify_write(result, event["id"], cancelling=patch is None)
+    if patch is None:
+        await apply_events(db, account, [cancelled])
+        saved = None
+    else:
+        await apply_events(db, account, [result])
+        saved = await local_event(db, account, result["id"])
     await db.commit()
     return saved
 

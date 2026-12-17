@@ -104,6 +104,25 @@ def test_conflict_and_google_failures(api, google):
     assert api.get(path).status_code == 404
 
 
+def test_create_cannot_overwrite_an_unrelated_event(api, google):
+    original = api.post("/events", json=TIMED).json()
+    wrong_event = event(original["id"], summary="Unrelated response")
+    google.replies.append(httpx.Response(200, json=wrong_event))
+
+    assert api.post("/events", json=ALL_DAY).status_code == 502
+    assert api.get("/events").json() == [original]
+
+
+def test_update_rejects_unexpected_cancellation(api, google):
+    original = api.post("/events", json=TIMED).json()
+    path = "/events/" + original["id"]
+    cancelled = {"id": original["id"], "status": "cancelled"}
+    google.replies.append(httpx.Response(200, json=cancelled))
+
+    assert api.patch(path, json={"summary": "New title"}).status_code == 502
+    assert api.get(path).json() == original
+
+
 def test_account_isolation_and_disconnect(api, google):
     alice = api.headers["Authorization"]
     google.page(event("shared"))
