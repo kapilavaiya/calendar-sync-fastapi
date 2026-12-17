@@ -2,7 +2,7 @@
 
 A FastAPI backend that mirrors each connected user's primary Google Calendar in PostgreSQL. It uses SQLAlchemy 2, Alembic, Pydantic, OAuth 2.0 and the Calendar v3 REST API.
 
-[Live booking (1:15)](docs/calendar-sync-live.mp4) · [Full demo (2:32)](docs/calendar-sync-demo.mp4) · [Swagger UI after startup](http://localhost:8000/docs) · [API examples](#create-read-update-and-delete) · [Limitations](#assumptions-and-limitations)
+[Live booking (1:01)](docs/calendar-sync-live.mp4) · [Full demo (2:18)](docs/calendar-sync-demo.mp4) · [Swagger UI after startup](http://localhost:8000/docs) · [API examples](#create-read-update-and-delete) · [Limitations](#assumptions-and-limitations)
 
 - A successful create, patch or delete returns after Google accepts the change and PostgreSQL commits it. Reads come from PostgreSQL.
 - A worker starts with FastAPI, imports the calendar after login, then polls for changes every 30 seconds by default. Keep the application running for automatic sync. No public webhook, Redis or separate scheduler is needed.
@@ -12,23 +12,27 @@ A FastAPI backend that mirrors each connected user's primary Google Calendar in 
 
 [Watch the live meeting booking](docs/calendar-sync-live.mp4) or download the [full walkthrough](docs/calendar-sync-demo.mp4), which adds the original simulated tests after the live section.
 
-In the first section, an automated Chrome session uses Swagger UI to book a private weekly meeting on a connected Google account. The filtered calendar view reads the series and its dates directly from the live Google Calendar API. The recording uses a custom viewer for the booking and SQL results so other appointments, account information and credentials stay off screen. The viewer is a recording aid. The application itself is a backend service.
+The live recording shows a private weekly meeting created in Swagger UI and displayed in the signed-in [Google Calendar website](https://calendar.google.com/). The day view is a screen capture of Chrome. The browser bar shows the Calendar URL. The recording crops out the account menu and personal information.
 
-The room change goes directly to Google. The worker picks it up and updates the same PostgreSQL row. The recording uses an isolated database schema and a three-second polling interval. The application default is 30 seconds. The meeting had no guests and the entire series was deleted after the test.
+The room change uses a direct Google Calendar API request. The recording shows the result in Google Calendar and the matching row in PostgreSQL after an automatic import. The final deletion goes through FastAPI. There were no guests and the temporary meeting was removed.
+
+The walkthrough is automated. Swagger and the database query appear in a recording tool that limits the displayed fields to the demo event. The API runs with a temporary PostgreSQL schema and polls every three seconds for the recording. The application's default interval is 30 seconds.
 
 | Time | Source | What to watch |
 | --- | --- | --- |
-| 0:00 | Live | Submit the recurring meeting in Swagger UI and check the 201 response |
-| 0:20 | Live | Open the confirmed meeting and inspect its four dates |
-| 0:29 | Live | Match the Google event ID with the row in PostgreSQL |
-| 0:34 | Live | Change the room through Google and verify the automated import |
-| 0:54 | Live | Cancel one occurrence, delete the series and confirm cleanup |
-| 1:15 | Transition | The remaining tests use a simulated Google Calendar API |
-| 1:25 | Simulated | Create a weekly series and expand its four occurrences |
-| 1:36 | Simulated | Edit one date, cancel another and rename the series |
-| 1:52 | Simulated | Reject a stale update with HTTP 412 |
-| 1:57 | Simulated | Automatically import a new event, an edit and a deletion |
-| 2:20 | Simulated | Remove the series and verify cleanup |
+| 0:00 | Live | Create a private weekly meeting in Swagger UI |
+| 0:20 | Live | Check the initial room and Google event ID in PostgreSQL |
+| 0:27 | Live | See the 10 AM booking in Chrome on calendar.google.com |
+| 0:34 | Live | Check the change from Studio 1 to Studio 2 on the Calendar website |
+| 0:41 | Live | Run the database query again and verify the automatic update |
+| 0:47 | Live | Refresh the Google Calendar day view after the API deletes the series |
+| 0:55 | Live | Verify the database query returns zero rows |
+| 1:01 | Transition | The remaining tests use a simulated Google Calendar API |
+| 1:11 | Simulated | Create a weekly series and expand its four occurrences |
+| 1:22 | Simulated | Edit one date, cancel another and rename the series |
+| 1:38 | Simulated | Reject a stale update with HTTP 412 |
+| 1:44 | Simulated | Automatically import a new event, an edit and a deletion |
+| 2:07 | Simulated | Remove the series and verify cleanup |
 
 ## Architecture
 
