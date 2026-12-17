@@ -32,7 +32,7 @@ flowchart LR
     Alembic[Alembic] -->|Startup migrations| DB
 ```
 
-The same service runs request handlers and a background task. The worker never sends imported events back to Google. An echoed API write updates the existing database row. The API responds to a stale `If-Match` with HTTP 412 so the caller can review the latest event before trying again.
+The same service runs request handlers and a background task. The worker never sends imported events back to Google. Incremental imports skip unchanged events. Full imports mark every event they see, including unchanged ones, so that cleanup preserves them. The API responds to a stale `If-Match` with HTTP 412 so the caller can review the latest event before trying again.
 
 | Module | Responsibility |
 | --- | --- |
@@ -215,11 +215,14 @@ The worker requests `singleEvents=false` and `showDeleted=true`. It imports pare
 
 The API and polling task use SQLAlchemy async sessions with psycopg and an async HTTPX client. Requests get independent sessions that roll back on failure and close when the request finishes. Logs cover worker startup, changed calendars, event writes and errors without including event bodies, authorization codes or token values.
 
-PostgreSQL row locks serialize writes and pulls for a given account. Background workers use `FOR UPDATE SKIP LOCKED` so multiple processes can handle different accounts. Each pull follows Google's [incremental sync protocol](https://developers.google.com/workspace/calendar/api/guides/sync). Every page and the final cursor commit together. A 410 response rolls back the partial pull, then reconciles a full snapshot for that account in the same transaction. A failure keeps the previous snapshot and cursor. Transient failures back off exponentially, up to 15 minutes with default settings. A rejected refresh grant pauses automatic sync until sign-in.
+PostgreSQL row locks serialize writes and pulls for a given account. Background workers use `FOR UPDATE SKIP LOCKED` so multiple processes can handle different accounts. Each pull follows Google's [incremental sync protocol](https://developers.google.com/workspace/calendar/api/guides/sync). Every page and the final cursor commit together.
+
+The worker checks for exactly one of the two [Calendar pagination tokens](https://developers.google.com/workspace/calendar/api/v3/reference/events/list). A page token continues the pull. A sync token completes it. If both tokens appear, neither appears or a page token repeats, the worker aborts before pruning the snapshot. A 410 response during an incremental pull rolls back that attempt, then starts a full import in the same transaction. A failure keeps the previous snapshot and cursor. Transient failures back off exponentially, up to 15 minutes with default settings. A rejected refresh grant pauses automatic sync until sign-in.
 
 The default polling interval is configurable through `SYNC_INTERVAL_SECONDS`. It measures the delay after a successful pull. Actual latency also depends on calendar size, service availability and the number of connected accounts.
 
 - PATCH and DELETE send the stored [Google ETag](https://developers.google.com/workspace/calendar/api/guides/version-resources) as `If-Match`. Clients can also send the exact `etag` from GET, including quotes. On 412, pull again, inspect the current event and reapply the intended change.
+- The service checks the [event ID and status](https://developers.google.com/workspace/calendar/api/v3/reference/events) returned by Google for creates, edits and single-occurrence cancellations. An inconsistent reply returns HTTP 502 and leaves the local record untouched. Check the next successful import before retrying an uncertain write.
 - Google and PostgreSQL cannot commit in a single transaction. If Google succeeds and the database commit or network response fails, the next pull reconciles the change. A rejected Google write never creates a local-only event. Failed writes are returned to the caller for retry.
 - For POST retries, reuse the optional UUID `Idempotency-Key`. The API uses its lowercase hex form as the [Google event ID](https://developers.google.com/workspace/calendar/api/v3/reference/events). If Google returns 409 for an existing ID, sync and fetch that ID to check the original result. Omitting the header generates a fresh ID each time.
 
