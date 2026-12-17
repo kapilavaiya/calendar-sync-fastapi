@@ -15,6 +15,16 @@ TOKEN_URL = "https://oauth2.googleapis.com/token"
 USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
 EVENTS_URL = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
 CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.events.owned"
+RATE_LIMIT_REASONS = ("rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded")
+ERROR_MESSAGES = {
+    400: "Google rejected the request",
+    403: "Google denied access",
+    404: "Event or calendar not found on Google",
+    409: "Google event ID already exists",
+    410: "Google resource or sync token expired",
+    412: "Event has changed on Google. Sync and retry with the latest version.",
+    429: "Google Calendar rate limit exceeded",
+}
 
 
 class GoogleError(Exception):
@@ -30,6 +40,16 @@ class Grant(BaseModel):
     expires_in: int = Field(gt=0)
     refresh_token: str | None = None
     scope: str | None = None
+
+
+def is_rate_limit(error: object) -> bool:
+    """Google may return a quota failure as 403 with a list of reasons."""
+    if not isinstance(error, dict) or not isinstance(error.get("errors"), list):
+        return False
+    return any(
+        isinstance(detail, dict) and detail.get("reason") in RATE_LIMIT_REASONS
+        for detail in error["errors"]
+    )
 
 
 async def request_json(client: httpx.AsyncClient, method: str, url: str, **kwargs) -> dict:
@@ -50,21 +70,11 @@ async def request_json(client: httpx.AsyncClient, method: str, url: str, **kwarg
     error = data.get("error") if isinstance(data, dict) else None
     if response.status_code == 401 or error == "invalid_grant":
         raise GoogleError(401, "Reconnect with Google at /auth/google")
-    if response.status_code == 403 and isinstance(error, dict):
-        reasons = {e.get("reason") for e in error.get("errors", [])}
-        if reasons & {"rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded"}:
-            raise GoogleError(429, "Google Calendar rate limit exceeded")
-    messages = {
-        400: "Google rejected the request",
-        403: "Google denied access",
-        404: "Event or calendar not found on Google",
-        409: "Google event ID already exists",
-        410: "Google resource or sync token expired",
-        412: "Event has changed on Google. Sync and retry with the latest version.",
-        429: "Google Calendar rate limit exceeded",
-    }
-    if response.status_code in messages:
-        raise GoogleError(response.status_code, messages[response.status_code])
+    status = response.status_code
+    if status == 403 and is_rate_limit(error):
+        status = 429
+    if status in ERROR_MESSAGES:
+        raise GoogleError(status, ERROR_MESSAGES[status])
     raise GoogleError(502, "Google service error")
 
 

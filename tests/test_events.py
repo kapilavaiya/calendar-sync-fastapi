@@ -123,6 +123,25 @@ def test_update_rejects_unexpected_cancellation(api, google):
     assert api.get(path).json() == original
 
 
+@pytest.mark.parametrize(
+    ("errors", "expected"),
+    [
+        (None, 403),
+        (["invalid"], 403),
+        ([{"reason": ["invalid"]}], 403),
+        ([None, {"reason": "userRateLimitExceeded"}], 429),
+        ([{"reason": "quotaExceeded"}], 429),
+    ],
+)
+def test_google_permission_errors_are_sanitized(api, google, errors, expected):
+    response = {"error": {"message": "private data", "errors": errors}}
+    google.replies.append(httpx.Response(403, json=response))
+    result = api.post("/events", json=TIMED)
+    assert result.status_code == expected
+    assert "private data" not in result.text
+    assert api.get("/events").json() == []
+
+
 def test_account_isolation_and_disconnect(api, google):
     alice = api.headers["Authorization"]
     google.page(event("shared"))
