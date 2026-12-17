@@ -2,14 +2,38 @@
 
 A FastAPI backend that mirrors each connected user's primary Google Calendar in PostgreSQL. It uses SQLAlchemy 2, Alembic, Pydantic, OAuth 2.0 and the Calendar v3 REST API.
 
+[Demo video](docs/calendar-sync-demo.mp4) · [Swagger UI after startup](http://localhost:8000/docs) · [API examples](#create-read-update-and-delete) · [Limitations](#assumptions-and-limitations)
+
 - A successful create, patch or delete returns after Google accepts the change and PostgreSQL commits it. Reads come from PostgreSQL.
 - A worker starts with FastAPI, imports the calendar after login, then polls for changes every 30 seconds by default. Keep the application running for automatic sync. No public webhook, Redis or separate scheduler is needed.
 - Each account has its own events, OAuth credentials and sync cursor. Each response includes Google's `id` and a stable UUID called `local_id`. Event URLs accept either identifier.
 
+## Architecture
+
+```mermaid
+flowchart LR
+    Client[REST client] -->|Bearer token| API[FastAPI routes]
+    API -->|OAuth and conditional writes| Google[Google Calendar API]
+    API -->|Read and save events| DB[(PostgreSQL)]
+    Worker[Async polling task] -->|Fetch changes with syncToken| Google
+    Worker -->|Upsert events and save cursor| DB
+    Alembic[Alembic] -->|Startup migrations| DB
+```
+
+The same service runs request handlers and a background task. The worker never sends imported events back to Google. An echoed API write updates the existing database row. The API responds to a stale `If-Match` with HTTP 412 so the caller can review the latest event before trying again.
+
+| Module | Responsibility |
+| --- | --- |
+| `app/main.py`, `app/database.py` | Migrations, connection pools, worker lifecycle and HTTP errors |
+| `app/auth.py`, `app/dependencies.py` | Google authorization, account isolation, sessions and locks |
+| `app/events.py`, `app/instances.py` | CRUD, filtering, whole series and individual occurrences |
+| `app/google.py`, `app/sync.py` | Calendar API requests, token refresh, paginated imports and retries |
+| `app/models.py`, `app/schemas.py` | SQLAlchemy tables and Pydantic request and response contracts |
+
 ## Configure Google
 
 1. Create or select a [Google Cloud project](https://console.cloud.google.com/), then enable the [Google Calendar API](https://console.cloud.google.com/apis/library/calendar-json.googleapis.com).
-2. Configure the [Google Auth Platform](https://console.cloud.google.com/auth/overview) consent screen. For an external app in testing, add the accounts you will use as test users. The requested scopes are `openid` for the stable account identifier and `https://www.googleapis.com/auth/calendar.events.owned` for calendar events.
+2. In [Google Auth Platform](https://console.cloud.google.com/auth/overview), open **Branding** and configure the app name, support email and contact information. For a personal Gmail account choose **External**. While testing, open **Audience → Test users → Add users**, add each account you plan to sign in with, and save. Under **Data Access**, select `openid` for the stable account identifier and `https://www.googleapis.com/auth/calendar.events.owned` for calendar events.
 3. Create an OAuth client of type **Web application**. Register exactly `http://localhost:8000/auth/google/callback` as an authorized redirect URI for local development.
 4. For a new installation, create a private configuration file and generate a database password and a [Fernet](https://cryptography.io/en/latest/fernet/) key. Keep your existing `.env` when upgrading.
 
@@ -92,11 +116,18 @@ The application token expires after 24 hours. Signing in again rotates it. Backg
 | POST | `/events` | Create an event and return it with HTTP 201 |
 | PATCH | `/events/{id}` | Update supplied fields and return Google's result |
 | DELETE | `/events/{id}` | Delete an event and return HTTP 204 |
+| GET | `/events/{id}/instances` | Ask Google for one page of occurrences of a series |
+| PATCH | `/events/{id}/instances/{instance_id}` | Edit only the specified occurrence |
+| DELETE | `/events/{id}/instances/{instance_id}` | Cancel only the specified occurrence |
 | GET | `/sync` | Check last success, next attempt, consecutive failures and last error |
 | POST | `/sync` | Pull immediately, useful for troubleshooting |
 | DELETE | `/auth/connection` | Stop syncing and erase the caller's local account, credentials and events. Google events remain intact. |
 
 All event, sync and disconnect requests require `Authorization: Bearer <token>`. Disconnecting removes local credentials. The user can also revoke the OAuth grant in [Google Account connections](https://myaccount.google.com/connections).
+
+### Filter and paginate
+
+`GET /events?q=review&kind=series&start_date=2027-04-01&end_date=2027-04-30&limit=20&offset=0` finds April series with “review” in the title, description or location. Matching ignores case. The filters are optional and run before pagination in stable Google ID order. Use `kind=single`, `kind=series` or `kind=exception`. The date bounds include both endpoints and use the date portion of the stored start, which is the first occurrence for a series. For dates within an existing series use the instances endpoint.
 
 ### Create, read, update and delete
 
@@ -161,6 +192,12 @@ The first start sets the weekday or day of the month. Months without that day ar
 
 The worker requests `singleEvents=false` and `showDeleted=true`. It imports parent rules and changed occurrences without expanding all dates. Cancelled occurrences are stored as hidden exceptions while the series exists. To test inbound sync, edit a series in Google Calendar, select **All events**, and check `GET /events/{id}` after the next poll. No manual sync call is needed.
 
+### Change just one occurrence
+
+1. Call `GET /events/{id}/instances?time_min=2027-04-01T00:00:00Z&time_max=2027-06-01T00:00:00Z&limit=20` using the parent's Google or local ID. Google expands the series on demand. An optional `next_page_token` goes into the next request's `page_token` with the same filters.
+2. Select an item from `items`. Copy its Google `id` into the `instance_id` path parameter. For conflict detection, send that item's quoted `etag` in the `If-Match` header.
+3. Call `PATCH /events/{id}/instances/{instance_id}` with a body such as `{"location":"Room 4"}` or call `DELETE` on the same URL. The backend checks that the occurrence belongs to the requested series before writing. Only changed or cancelled occurrences are persisted separately. [Google's recurring event guide](https://developers.google.com/workspace/calendar/api/guides/recurringevents) describes how exceptions work.
+
 ## Consistency and recovery
 
 The API and polling task use SQLAlchemy async sessions with psycopg and an async HTTPX client. Requests get independent sessions that roll back on failure and close when the request finishes. Logs cover worker startup, changed calendars, event writes and errors without including event bodies, authorization codes or token values.
@@ -172,6 +209,15 @@ The default polling interval is configurable through `SYNC_INTERVAL_SECONDS`. It
 - PATCH and DELETE send the stored [Google ETag](https://developers.google.com/workspace/calendar/api/guides/version-resources) as `If-Match`. Clients can also send the exact `etag` from GET, including quotes. On 412, pull again, inspect the current event and reapply the intended change.
 - Google and PostgreSQL cannot commit in a single transaction. If Google succeeds and the database commit or network response fails, the next pull reconciles the change. A rejected Google write never creates a local-only event. Failed writes are returned to the caller for retry.
 - For POST retries, reuse the optional UUID `Idempotency-Key`. The API uses its lowercase hex form as the [Google event ID](https://developers.google.com/workspace/calendar/api/v3/reference/events). If Google returns 409 for an existing ID, sync and fetch that ID to check the original result. Omitting the header generates a fresh ID each time.
+
+## Assumptions and limitations
+
+- Each signed-in account syncs its primary calendar. To connect another account, sign in again with that account and keep the two bearer tokens separate. Only the latest application token for a given account remains valid.
+- The service must be running to poll. Changes made while it is offline are picked up from the saved cursor after restart. A revoked or expired refresh grant requires reconnecting that account.
+- Reads use the local snapshot, except for occurrence expansion, which requires Google connectivity. Polling runs every 30 seconds by default and can take longer under load or during retries. Use pagination for large calendars.
+- The API creates daily, weekly and monthly rules. Google-created advanced rules survive imports and unrelated patches. Replacing a rule replaces all exclusions too. Editing attendees, moving an event between calendars and changing only “this and following” dates are outside the write API.
+- The service resolves concurrent edits by rejecting stale writes. It does not merge conflicting fields automatically. Only background imports are retried by the worker. A client must check the latest state after an ambiguous write failure.
+- Compose binds to localhost. Production deployments need a registered HTTPS callback, private secrets, restricted database access and appropriate consent-screen configuration.
 
 ## Test
 

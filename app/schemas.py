@@ -120,6 +120,7 @@ class EventCreate(Input):
     start: When
     end: When
     recurrence: Recurrence | None = None
+    visibility: Literal["default", "private"] | None = None
 
     @model_validator(mode="after")
     def valid_period(self) -> Self:
@@ -177,6 +178,11 @@ class GoogleEvent(BaseModel):
     recurringEventId: str | None = Field(
         default=None, description="Parent ID of a changed occurrence"
     )
+
+
+class InstancePage(BaseModel):
+    items: list[GoogleEvent]
+    next_page_token: str | None = None
 
 
 class EventRead(GoogleEvent):

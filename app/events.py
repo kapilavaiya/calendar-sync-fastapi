@@ -1,12 +1,12 @@
 import logging
-from datetime import UTC, datetime
-from typing import Annotated
+from datetime import UTC, date, datetime
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import TypeAdapter
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dependencies import DB, CurrentAccount, GoogleClient
@@ -83,8 +83,18 @@ async def list_events(
     account: CurrentAccount,
     limit: Annotated[int | None, Query(ge=1, le=500)] = None,
     offset: Annotated[int, Query(ge=0)] = 0,
+    q: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
+    kind: Literal["single", "series", "exception"] | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
 ) -> list[EventRead]:
-    """List all active events by ID, or pass limit and offset to request a page."""
+    """Filter active events, then paginate by ID.
+
+    q searches title, description and location. Dates include both endpoints and match
+    the returned start date (first start for a series). Use /instances for occurrences.
+    """
+    if start_date and end_date and end_date < start_date:
+        raise HTTPException(422, "end_date must be on or after start_date")
     query = (
         select(Event.local_id, Event.resource)
         .where(Event.account_id == account.id, Event.resource["status"].astext != "cancelled")
@@ -92,6 +102,31 @@ async def list_events(
         .limit(limit)
         .offset(offset)
     )
+    if q:
+        query = query.where(
+            or_(
+                *(
+                    Event.resource[field].astext.icontains(q, autoescape=True)
+                    for field in ("summary", "description", "location")
+                )
+            )
+        )
+    if kind:
+        parent = Event.resource["recurringEventId"].astext
+        has_rule = Event.resource["recurrence"][0].astext.is_not(None)
+        if kind == "exception":
+            query = query.where(parent.is_not(None))
+        elif kind == "series":
+            query = query.where(has_rule)
+        else:
+            query = query.where(parent.is_(None), has_rule.is_not(True))
+    if start_date or end_date:
+        start = Event.resource["start"]
+        day = func.coalesce(start["date"].astext, func.left(start["dateTime"].astext, 10))
+        if start_date:
+            query = query.where(day >= start_date.isoformat())
+        if end_date:
+            query = query.where(day <= end_date.isoformat())
     rows = await db.execute(query)
     return [EventRead.model_validate({**resource, "local_id": uid}) for uid, resource in rows]
 
@@ -130,36 +165,40 @@ async def modify(
     event: dict,
     if_match: str | None,
     patch: dict | None,
-) -> dict:
+) -> EventRead | None:
     if if_match is not None and if_match != event["etag"]:
         raise HTTPException(412, "Event has changed. Retrieve the latest version.")
     cancelled = {
         key: event[key] for key in ("id", "recurringEventId", "originalStartTime") if key in event
     }
     cancelled["status"] = "cancelled"
+    cancel_instance = patch is None and "recurringEventId" in event
     try:
         result = await google.events(
             account,
-            "DELETE" if patch is None else "PATCH",
+            "PATCH" if patch is not None or cancel_instance else "DELETE",
             event_id=event["id"],
             etag=event["etag"],
-            body=patch,
+            body={"status": "cancelled"} if cancel_instance else patch,
         )
     except GoogleError as exc:
         if exc.status in (404, 410):
             await apply_events(db, account, [cancelled])
             await db.commit()
             if patch is None:
-                return {}
+                return None
             raise HTTPException(404, "Event no longer exists on Google") from exc
         if exc.status == 412:
             account.next_sync_at = datetime.now(UTC)
             await db.commit()
         raise
 
+    if patch is not None and result.get("id") != event["id"]:
+        raise GoogleError(502, "Google returned an unexpected event ID")
     await apply_events(db, account, [cancelled if patch is None else result])
+    saved = await local_event(db, account, result["id"]) if patch is not None else None
     await db.commit()
-    return result
+    return saved
 
 
 @router.patch("/{event_id}", response_model_exclude_unset=True)
@@ -177,7 +216,8 @@ async def update_event(
     patch = event_body(data, resource)
     updated = await modify(db, account, google, resource, if_match, patch)
     logger.info("Event updated local_id=%s", event.local_id)
-    return EventRead.model_validate({**updated, "local_id": event.local_id})
+    assert updated is not None
+    return updated
 
 
 @router.delete("/{event_id}", status_code=204)

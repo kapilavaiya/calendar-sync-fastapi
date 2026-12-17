@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app import auth, events
+from app import auth, events, instances
 from app.config import Settings
 from app.database import upgrade_database
 from app.dependencies import DB, CurrentAccount, GoogleClient
@@ -72,6 +72,7 @@ def create_app(
     )
     api.include_router(auth.router)
     api.include_router(events.router)
+    api.include_router(instances.router)
 
     @api.exception_handler(GoogleError)
     async def google_error(request: Request, exc: GoogleError) -> JSONResponse:

@@ -128,12 +128,15 @@ class Google:
         method: str,
         *,
         event_id: str | None = None,
+        instances: bool = False,
         params: dict | None = None,
         body: dict | None = None,
         etag: str | None = None,
     ) -> dict:
         """Call while holding the account row lock so token refreshes cannot race."""
         url = EVENTS_URL if event_id is None else f"{EVENTS_URL}/{quote(event_id, safe='')}"
+        if instances:
+            url += "/instances"
         headers = {"If-Match": etag} if etag else {}
 
         async def send() -> dict:
