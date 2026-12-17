@@ -2,11 +2,23 @@
 
 A FastAPI backend that mirrors each connected user's primary Google Calendar in PostgreSQL. It uses SQLAlchemy 2, Alembic, Pydantic, OAuth 2.0 and the Calendar v3 REST API.
 
-[Demo video](docs/calendar-sync-demo.mp4) · [Swagger UI after startup](http://localhost:8000/docs) · [API examples](#create-read-update-and-delete) · [Limitations](#assumptions-and-limitations)
+[Demo video (MP4, 1 min 13 sec)](docs/calendar-sync-demo.mp4) · [Swagger UI after startup](http://localhost:8000/docs) · [API examples](#create-read-update-and-delete) · [Limitations](#assumptions-and-limitations)
 
 - A successful create, patch or delete returns after Google accepts the change and PostgreSQL commits it. Reads come from PostgreSQL.
 - A worker starts with FastAPI, imports the calendar after login, then polls for changes every 30 seconds by default. Keep the application running for automatic sync. No public webhook, Redis or separate scheduler is needed.
 - Each account has its own events, OAuth credentials and sync cursor. Each response includes Google's `id` and a stable UUID called `local_id`. Event URLs accept either identifier.
+
+## Demo
+
+The video shows a Chrome test client exercising the FastAPI application with a temporary PostgreSQL schema and a simulated Google Calendar API. The client displays request excerpts and verified results, including database checks. The recording uses a three-second polling interval to show automatic imports.
+
+| Time | What to watch |
+| --- | --- |
+| 0:06 | Create a weekly series and expand its four occurrences |
+| 0:17 | Edit one meeting, cancel another and rename the parent |
+| 0:33 | Reject an outdated update with HTTP 412 |
+| 0:38 | Import a calendar event, find its new title and observe its deletion without calling `POST /sync` |
+| 1:01 | Delete the series and verify cleanup |
 
 ## Architecture
 
@@ -159,6 +171,7 @@ To verify the reverse direction, create an event in the [Google Calendar web app
 - Set both boundaries to `{"date":"YYYY-MM-DD"}` for all-day events. The end is exclusive. For a one-day event on May 1, use May 2 for the end date. Timed events require an explicit UTC offset or `Z`. An optional `timeZone` must be an IANA zone name.
 - A patch can change either time boundary, subject to the combined period being valid. Send both together to switch between timed and all-day events. Send `null` to clear the location or description.
 - Use `summary` or `title` for the event title. Responses use Google's `summary` field. PostgreSQL stores the complete Google resource as JSONB, including any fields this API doesn't edit, such as attendees.
+- To create a private event, include `"visibility": "private"` in the POST body. Omitting the field uses the calendar's default visibility.
 
 ### Create and manage a recurring series
 
